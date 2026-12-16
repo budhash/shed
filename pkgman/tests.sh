@@ -467,6 +467,56 @@ test_manifest_upgrade_only() {
   rm -f "$_m"
 }
 
+test_upgrade_deps_honors_hold() {
+  _section_header "P1: upgrade-deps — a hold= row survives the dependency sweep too (live-found)"
+  setup_cfg
+  # shellcheck disable=SC1091
+  source ./pkglib
+
+  # THE BUG: `upgrade` skips a held row, but `upgrade-deps` shelled out to a BARE `brew upgrade`,
+  # which cannot express an exception — so the dependency tier swept the very row the hold protects.
+  # Live cost: a coupled terminal multiplexer upgraded out from under its dependants mid-session.
+  local _mh; _mh=$(mktemp "${TMPDIR:-/tmp}/deps-hold-XXXXXX")
+  printf 'plain  | brew | p |                      | \n' >  "$_mh"
+  printf 'couple | brew | c | hold=coupled:a+b     | \n' >> "$_mh"
+  local out; out=$($TOOL --dry-run upgrade-deps "$_mh" --host macmini 2>&1)
+  assert_contains "$out" "--exclude=couple" "an unscoped sweep excludes the held row"
+  assert_contains "$out" "excluded from the sweep (couple)" "the exclusion names the held row, not silently"
+  assert_contains "$out" "as a DEPENDENT" "states the honest limit: exclusion removes the sweep, not the graph"
+
+  # hold=false/no/0 is an explicit NOT-held and must not be excluded
+  local _mf; _mf=$(mktemp "${TMPDIR:-/tmp}/deps-nohold-XXXXXX")
+  printf 'plain | brew | p | hold=false | \n' > "$_mf"
+  out=$($TOOL --dry-run upgrade-deps "$_mf" --host macmini 2>&1)
+  assert_eq 0 "$(printf '%s\n' "$out" | grep -c -- '--exclude=' || true)" "hold=false is not a hold"
+
+  # no held rows at all => no --exclude, i.e. the previous behaviour is untouched
+  local _mn; _mn=$(mktemp "${TMPDIR:-/tmp}/deps-none-XXXXXX")
+  printf 'plain | brew | p | | \n' > "$_mn"
+  out=$($TOOL --dry-run upgrade-deps "$_mn" --host macmini 2>&1)
+  assert_eq 0 "$(printf '%s\n' "$out" | grep -c -- '--exclude=' || true)" "no holds => no exclusion argument"
+
+  # a row held but filtered out by TAGS is not this host's hold, so it must not be excluded here
+  local _mt; _mt=$(mktemp "${TMPDIR:-/tmp}/deps-tag-XXXXXX")
+  printf 'plain  | brew | p |                  | \n' >  "$_mt"
+  printf 'elsewr | brew | e | hold=coupled:x   | otherhost\n' >> "$_mt"
+  out=$($TOOL --dry-run upgrade-deps "$_mt" --host macmini 2>&1)
+  assert_eq 0 "$(printf '%s\n' "$out" | grep -c -- '--exclude=elsewr' || true)" "a hold on another host's row is not excluded here"
+
+  # TARGETED runs are already deliberate: naming dependencies must not acquire an exclusion
+  out=$($TOOL --dry-run upgrade-deps "$_mh" --host macmini --only=openssl 2>&1)
+  assert_eq 0 "$(printf '%s\n' "$out" | grep -c -- '--exclude=' || true)" "--only is deliberate; no exclusion is injected"
+  assert_contains "$out" "openssl" "the named dependency still passes through"
+
+  # the filter itself: exact-name matching, no substring false positives
+  assert_eq "ab" "$(printf 'ab\n' | _pkglib.filter_excluded 'a')" "a is not a prefix-match for ab"
+  assert_eq "" "$(printf 'a\n' | _pkglib.filter_excluded 'a')" "an exact name is dropped"
+  assert_eq "a" "$(printf 'a\n' | _pkglib.filter_excluded '')" "an empty csv drops nothing"
+  assert_eq "b" "$(printf 'a\nb\nc\n' | _pkglib.filter_excluded 'a,c')" "every csv entry is honoured"
+
+  rm -f "$_mh" "$_mf" "$_mn" "$_mt"
+}
+
 test_upgrade_deps() {
   _section_header "P1: upgrade-deps — dependency tier (optional per-manager capability, honest no-ops)"
   setup_cfg
