@@ -622,6 +622,19 @@ pkglib.brew.uninstall() {
   pkglib.common.uninstall "brew" "$@"
 }
 
+##@ Drop names present in a csv from a newline-delimited candidate list on stdin. Used by the
+##@ dependency-tier upgrades to honour a manifest `hold=`: a bulk "upgrade everything outdated" cannot
+##@ express an exception, so the caller enumerates candidates and subtracts the held ones instead.
+##: printf 'a\nb\n' | _pkglib.filter_excluded "b"   -> a
+_pkglib.filter_excluded() {
+  local _excl="${1:-}" _n
+  while IFS= read -r _n; do
+    [[ -z "$_n" ]] && continue
+    case ",$_excl," in *",$_n,"*) continue ;; esac
+    printf '%s\n' "$_n"
+  done
+}
+
 ##@ brew dependency-tier upgrade (OPTIONAL capability - see pkglib.common.has_dep_tier).
 ##@ Upgrades software this manager installed as transitive DEPENDENCIES, which a manifest never
 ##@ declares (only top-level intent is declared). With names, upgrades just those; bare, sweeps all
@@ -630,9 +643,23 @@ pkglib.brew.uninstall() {
 ##: pkglib.brew.upgrade_deps [name...] -> pkglib.brew.upgrade_deps openssl ca-certificates
 pkglib.brew.upgrade_deps() {
   _pkglib.require_tool "brew" || return $_E_DEP
+  # A leading --exclude=<csv> names packages that must NOT be upgraded (the caller's held rows).
+  # `brew upgrade` has no exclude flag, so honouring it means enumerating what is outdated and
+  # subtracting, rather than sweeping.
+  local _excl=""
+  case "${1:-}" in --exclude=*) _excl="${1#*=}"; shift ;; esac
   if [[ $# -gt 0 ]]; then
     _debug "brew upgrade $*"
     brew upgrade "$@" || { _error "brew upgrade failed: $*"; return $_E; }
+  elif [[ -n "$_excl" ]]; then
+    local _cand=() _n
+    while IFS= read -r _n; do [[ -n "$_n" ]] && _cand+=("$_n"); done < <(brew outdated --quiet 2>/dev/null | _pkglib.filter_excluded "$_excl")
+    if [[ ${#_cand[@]} -eq 0 ]]; then
+      _debug "brew upgrade: nothing outdated outside the held set ($_excl)"
+      return 0
+    fi
+    _debug "brew upgrade ${_cand[*]} (all outdated except held: $_excl)"
+    brew upgrade "${_cand[@]}" || { _error "brew upgrade failed: ${_cand[*]}"; return $_E; }
   else
     _debug "brew upgrade (all outdated, incl. dependencies)"
     brew upgrade || { _error "brew upgrade failed"; return $_E; }
@@ -832,9 +859,23 @@ pkglib.apt.status() {
 ##: pkglib.apt.upgrade_deps [name...] -> pkglib.apt.upgrade_deps libssl3
 pkglib.apt.upgrade_deps() {
   _pkglib.require_tool "apt-get" || return $_E_DEP
+  local _excl=""
+  case "${1:-}" in --exclude=*) _excl="${1#*=}"; shift ;; esac
   if [[ $# -gt 0 ]]; then
     _debug "apt-get install --only-upgrade -y $*"
     apt-get install --only-upgrade -y "$@" || { _error "apt-get upgrade failed: $*"; return $_E; }
+  elif [[ -n "$_excl" ]]; then
+    # `apt-get upgrade` takes no exclude flag; apt-mark hold is persistent STATE, which a one-shot
+    # upgrade must not leave behind. So enumerate and subtract, as brew does.
+    local _cand=() _n
+    while IFS= read -r _n; do [[ -n "$_n" ]] && _cand+=("$_n"); done \
+      < <(apt list --upgradable 2>/dev/null | sed -n 's|^\([^/ ]*\)/.*|\1|p' | _pkglib.filter_excluded "$_excl")
+    if [[ ${#_cand[@]} -eq 0 ]]; then
+      _debug "apt-get upgrade: nothing upgradable outside the held set ($_excl)"
+      return 0
+    fi
+    _debug "apt-get install --only-upgrade -y ${_cand[*]} (all upgradable except held: $_excl)"
+    apt-get install --only-upgrade -y "${_cand[@]}" || { _error "apt-get upgrade failed: ${_cand[*]}"; return $_E; }
   else
     _debug "apt-get upgrade -y (all outdated, incl. dependencies)"
     apt-get upgrade -y || { _error "apt-get upgrade failed"; return $_E; }
@@ -945,9 +986,15 @@ pkglib.dnf.status() {
 ##: pkglib.dnf.upgrade_deps [name...] -> pkglib.dnf.upgrade_deps openssl-libs
 pkglib.dnf.upgrade_deps() {
   _pkglib.require_tool "dnf" || return $_E_DEP
+  local _excl=""
+  case "${1:-}" in --exclude=*) _excl="${1#*=}"; shift ;; esac
   if [[ $# -gt 0 ]]; then
     _debug "dnf upgrade -y $*"
     dnf upgrade -y "$@" || { _error "dnf upgrade failed: $*"; return $_E; }
+  elif [[ -n "$_excl" ]]; then
+    # dnf is the one manager with a native exclude, so no enumeration is needed here.
+    _debug "dnf upgrade -y --exclude=$_excl (all outdated except held)"
+    dnf upgrade -y --exclude="$_excl" || { _error "dnf upgrade failed (excluding $_excl)"; return $_E; }
   else
     _debug "dnf upgrade -y (all outdated, incl. dependencies)"
     dnf upgrade -y || { _error "dnf upgrade failed"; return $_E; }

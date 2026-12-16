@@ -787,7 +787,8 @@ _manifest_upgrade_deps() {
   # a space-padded string membership test, no associative arrays.)
   # NB: collected into an ARRAY, not a space-joined string - this script runs with the secure
   # IFS=$'\n\t' (line 21), under which `for m in $space_joined` would not word-split at all.
-  local _name _handler _desc _params _tags _norm _seen=" " _mgr_arr=()
+  local _name _handler _desc _params _tags _norm _seen=" " _mgr_arr=() _held_csv=""
+  local _kv_arr=() _p _key _val
   while IFS='|' read -r _name _handler _desc _params _tags || [[ -n "$_name" ]]; do
     _name="$(_manifest_trim "${_name:-}")"
     [[ -z "$_name" ]] && continue
@@ -795,6 +796,19 @@ _manifest_upgrade_deps() {
     _handler="$(_manifest_trim "${_handler:-}")"
     _tags="$(_manifest_trim "${_tags:-}")"
     _tags_match "$_tags" "$_os" "$_host" </dev/null || continue
+    # HELD ROWS: a `hold=` row must survive the dependency sweep too. Collected here, FRESH from the
+    # manifest, exactly as _manifest_upgrade reads it - one marker, every organ.
+    _params="$(_manifest_trim "${_params:-}")"
+    if [[ -n "$_params" ]]; then
+      _kv_arr=(); IFS='!;' read -r -a _kv_arr <<< "$_params" || true
+      for _p in "${_kv_arr[@]+"${_kv_arr[@]}"}"; do
+        [[ -z "$_p" ]] && continue
+        _key="${_p%%=*}"; _val="${_p#*=}"; [[ "$_p" == "$_key" ]] && _val=""
+        if [[ "$_key" == "hold" ]]; then
+          case "$_val" in false|no|0) ;; *) _held_csv="${_held_csv:+$_held_csv,}$_name" ;; esac
+        fi
+      done
+    fi
     _norm="$(_normalize_and_validate_manager "$_handler" 2>/dev/null </dev/null)" || continue
     case "$_seen" in *" $_norm "*) continue ;; esac
     _seen="$_seen$_norm "
@@ -824,9 +838,17 @@ _manifest_upgrade_deps() {
     local _what="all outdated dependencies" _join="" _a
     for _a in "${_only_args[@]+"${_only_args[@]}"}"; do _join="${_join:+$_join }$_a"; done
     [[ -n "$_join" ]] && _what="$_join"
-    if ! _dry "pkglib.$_m.upgrade_deps ${_join:-<all>}"; then
+    # An UNSCOPED sweep is the dangerous one: bare `brew upgrade` (and apt/dnf equivalents) cannot
+    # express an exception, so without this a `hold=` row is swept by the dependency tier even though
+    # `upgrade` skips it. Naming dependencies on --only is already deliberate and stays untouched.
+    local _excl_arg=()
+    if [[ -z "$_ONLY" && -n "$_held_csv" ]]; then
+      _excl_arg=("--exclude=$_held_csv")
+      _what="$_what (excluding held: $_held_csv)"
+    fi
+    if ! _dry "pkglib.$_m.upgrade_deps ${_excl_arg[*]+${_excl_arg[*]} }${_join:-<all>}"; then
       u.info "upgrading $_m dependency tier: $_what"
-      if "pkglib.$_m.upgrade_deps" "${_only_args[@]+"${_only_args[@]}"}"; then _acted=$((_acted + 1))
+      if "pkglib.$_m.upgrade_deps" "${_excl_arg[@]+"${_excl_arg[@]}"}" "${_only_args[@]+"${_only_args[@]}"}"; then _acted=$((_acted + 1))
       else u.warn "dependency upgrade failed for $_m"; _failed=$((_failed + 1)); fi
     else
       _acted=$((_acted + 1))
@@ -835,6 +857,9 @@ _manifest_upgrade_deps() {
 
   u.info "✓ dependency tier: $_acted manager(s) upgraded, $_noop with no dependency tier, $_failed failed"
   [[ $_acted -gt 0 ]] && u.warn "the dependency tier is NOT manifest-scoped: a package manager resolves its own graph, so related packages may have been upgraded too"
+  # Honest limit: excluding a held row keeps it off the upgrade LIST, but a manager may still rebuild
+  # or bump it as a DEPENDENT of something that was upgraded. Exclusion removes the sweep, not the graph.
+  [[ $_acted -gt 0 && -n "$_held_csv" ]] && u.warn "held rows were excluded from the sweep ($_held_csv) - verify them anyway: a manager can still touch a held package as a DEPENDENT of one it upgraded"
   [[ $_failed -gt 0 ]] && return $_E
   return 0
 }
